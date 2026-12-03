@@ -1,10 +1,12 @@
 package app.luoxianlv.playback
 
+import android.os.Build
 import android.os.Handler
 import android.os.SystemClock
 import android.view.Display
 import app.luoxianlv.diagnostics.AppLog
 import app.luoxianlv.hot.contract.AccessibilityBinding
+import app.luoxianlv.hot.contract.SharedInput
 import app.luoxianlv.recognition.ScreenRecognizer
 import app.luoxianlv.recognition.ScreenshotAnalyzer
 import java.util.concurrent.Executors
@@ -19,6 +21,15 @@ internal class PlaybackScreenCapture(
     companion object {
         // 覆盖助手 5 秒硬截止和解析余量；快速截图识别完成后立即回调。
         const val RECOGNITION_TIMEOUT_MS = 7000L
+
+        /** 无障碍截图从 Android 11 起提供；shell 截图可用于 Android 8–10。 */
+        fun supported(): Boolean {
+            val mode = SharedInput.current()?.state()?.getString("mode")
+            return Build.VERSION.SDK_INT >= Build.VERSION_CODES.R ||
+                mode == SharedInput.SHIZUKU ||
+                mode == SharedInput.WIRELESS ||
+                mode == SharedInput.ROOT
+        }
     }
 
     private val jobs = AtomicInteger()

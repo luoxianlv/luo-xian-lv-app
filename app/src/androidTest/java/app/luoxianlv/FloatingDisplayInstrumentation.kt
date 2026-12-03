@@ -147,7 +147,8 @@ class FloatingDisplayInstrumentation : Instrumentation() {
                 val handler = value(floating, "handler") as android.os.Handler
                 check(!handler.hasCallbacks(value(floating, "tick") as Runnable)) { "收起气泡仍在周期刷新" }
             }
-            val listener = value(session, "displayListener") as DisplayManager.DisplayListener
+            val listener =
+                value(value(session, "displays")!!, "listener") as DisplayManager.DisplayListener
             var bubble: View? = null
             var anchorX = 0
             var anchorY = 0

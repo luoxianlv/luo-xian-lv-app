@@ -46,7 +46,7 @@ app/src/main/java/app/luoxianlv/
 | 首页 | `home/HomeScreen.kt` → `HomeOverview.kt`、`HomeHero.kt` |
 | 曲库与导入 | `library/LibraryViewModel.kt`、`ImportViewModel.kt` → `SongRepository.kt`、`ScoreParser.kt` |
 | 自动演奏 | `playback/PlaybackSession.kt` → `PlaybackTimeline.kt`、`FloatingControls.kt` |
-| 多人合奏 | `ensemble/EnsembleScreen.kt` → `EnsembleSession.kt`、`EnsembleScore.kt` |
+| 多人合奏 | `ensemble/EnsembleScreen.kt` → `EnsembleController.kt`、`EnsembleScore.kt` |
 | 按键识别 | `recognition/ScreenshotAnalyzer.kt` → `ScreenRecognizer.kt` |
 | 演练场 | `practice/PracticePage.kt` → `StageEntry.kt`、`PracticeKeyboard.kt` |
 | 壁纸 | `wallpaper/WallpaperPickerScreen.kt` → `WallpaperProjectStore.kt`、`PracticeBackdrop.kt` |
@@ -59,6 +59,7 @@ app/src/main/java/app/luoxianlv/
 | `modules/app-host/` | 可安装的纯 Java 宿主和系统组件 |
 | `modules/hot-core/` | 签名、下载、加载、激活与恢复 |
 | `modules/update-core/` | APK 下载、断点恢复、隔离差分合并与完整校验 |
+| `modules/input-core/` | 输入助手：Shizuku、无线调试与 Root 触控共存 |
 | `modules/hot-contract/` | 宿主与业务的稳定 Java 接口 |
 | `modules/app-runtime/` | Kotlin、Compose、第三方依赖及宿主级实时连接 |
 | `modules/app-business/` | 业务 APK，直接编译功能目录中的 Kotlin |
