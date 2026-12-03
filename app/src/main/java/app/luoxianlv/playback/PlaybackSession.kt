@@ -1,25 +1,23 @@
 package app.luoxianlv.playback
 
-import android.accessibilityservice.GestureDescription
 import android.content.Context
 import android.content.ContextWrapper
-import android.graphics.Path
-import android.graphics.Point
 import android.graphics.Rect
-import android.hardware.display.DisplayManager
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
-import android.view.Display
 import app.luoxianlv.BuildConfig
 import app.luoxianlv.core.Analytics
 import app.luoxianlv.diagnostics.AppLog
+import app.luoxianlv.ensemble.EnsembleScore
+import app.luoxianlv.ensemble.EnsembleSession
 import app.luoxianlv.hot.contract.AccessibilityBinding
 import app.luoxianlv.hot.contract.NativePage
 import app.luoxianlv.hot.contract.NativePlaybackSession
 import app.luoxianlv.hot.contract.PlaybackBridge
+import app.luoxianlv.hot.contract.SharedInput
 import app.luoxianlv.library.NoteEvent
 import app.luoxianlv.library.PlayMode
 import app.luoxianlv.library.ScoreWork
@@ -50,7 +48,6 @@ class PlaybackSession : ContextWrapper(null), NativePlaybackSession {
     private lateinit var binding: AccessibilityBinding
     @Volatile private var closed = false
     private var active = false
-    private var monitoring = false
     private var changeRevision = 0L
     private var listenerGeometry: FloatingDisplayGeometry? = null
     private var restoredFloating = false
@@ -61,7 +58,7 @@ class PlaybackSession : ContextWrapper(null), NativePlaybackSession {
 
     private val remoteFixJobs = AtomicInteger()
     private val handler = Handler(Looper.getMainLooper())
-    private val gestureWait = AccessibilityGestureWait(handler)
+    private val tap = AccessibilityTap(handler)
     private val screenCapture = PlaybackScreenCapture(handler) { closed }
     private var screenshotPermissionMissing = false
     private lateinit var repository: SongRepository
@@ -133,44 +130,40 @@ class PlaybackSession : ContextWrapper(null), NativePlaybackSession {
     private var recoveryAttempts = 0
     private var recoveryWasPlaying = false
     private val displayStability = DisplayStability()
-    private val monitorDisplay =
-        object : Runnable {
-            override fun run() {
-                if (!current) return
-                if (
-                    (playing || preparing || ensemble.active) &&
-                        !recoveringDisplay &&
-                        playbackDisplay != displayState()
-                )
-                    beginDisplayRecovery()
-                handler.postDelayed(this, 150)
-            }
-        }
-    private val displayListener =
-        object : DisplayManager.DisplayListener {
-            override fun onDisplayAdded(displayId: Int) = Unit
-
-            override fun onDisplayRemoved(displayId: Int) = Unit
-
-            override fun onDisplayChanged(displayId: Int) {
-                if (!current || displayId != Display.DEFAULT_DISPLAY) return
-                val geometry = floatingGeometry()
-                if (geometry == listenerGeometry) return
-                listenerGeometry = geometry
-                changeRevision++
-                if (::floating.isInitialized) floating.reposition()
-                if (
-                    (playing || preparing || ensemble.active) && playbackDisplay != displayState()
-                ) {
-                    beginDisplayRecovery()
+    private val displays: PlaybackDisplayWatcher =
+        PlaybackDisplayWatcher(
+            context = this,
+            handler = handler,
+            onChanged = ::onDisplayChanged,
+            onTick = {
+                current.also { live ->
+                    if (
+                        live &&
+                            (playing || preparing || ensemble.active) &&
+                            !recoveringDisplay &&
+                            playbackDisplay != displayState()
+                    )
+                        beginDisplayRecovery()
                 }
-            }
+            },
+        )
+
+    private fun onDisplayChanged() {
+        if (!current) return
+        val geometry = floatingGeometry()
+        if (geometry == listenerGeometry) return
+        listenerGeometry = geometry
+        changeRevision++
+        if (::floating.isInitialized) floating.reposition()
+        if ((playing || preparing || ensemble.active) && playbackDisplay != displayState()) {
+            beginDisplayRecovery()
         }
+    }
 
     private fun beginDisplayRecovery() {
         if (ensemble.active) {
             pauseNow()
-            app.luoxianlv.ensemble.EnsembleSession.current?.stopLocal(true)
+            EnsembleSession.current?.stopLocal(true)
             error = "屏幕发生变化，请重新准备合奏"
             floating.refresh()
             return
@@ -190,7 +183,7 @@ class PlaybackSession : ContextWrapper(null), NativePlaybackSession {
         preparing = true
         busy = false
         generation++
-        gestureWait.cancel()
+        tap.cancel()
         input.release()
         handler.removeCallbacks(next)
         recoveringDisplay = true
@@ -260,13 +253,7 @@ class PlaybackSession : ContextWrapper(null), NativePlaybackSession {
         floating.refresh()
     }
 
-    private fun displayState(): DisplayState {
-        val display =
-            getSystemService(DisplayManager::class.java).getDisplay(Display.DEFAULT_DISPLAY)
-        val size = Point()
-        @Suppress("DEPRECATION") display.getRealSize(size)
-        return DisplayState(size.x, size.y, display.rotation)
-    }
+    private fun displayState(): DisplayState = displays.state()
 
     val durationMs
         get() = timeline.durationMs
@@ -314,14 +301,14 @@ class PlaybackSession : ContextWrapper(null), NativePlaybackSession {
             if (current && (playing || preparing || ensemble.active)) {
                 val wasEnsemble = ensemble.active
                 pauseNow()
-                if (wasEnsemble) app.luoxianlv.ensemble.EnsembleSession.current?.stopLocal(true)
+                if (wasEnsemble) EnsembleSession.current?.stopLocal(true)
                 error = "输入状态已改变，请重新准备"
                 floating.refresh()
             }
         }
         AppLog.init(this)
         AppLog.log(
-            "播放会话已建立：输入模式=${app.luoxianlv.hot.contract.SharedInput.current()?.state()?.getString("mode")}；${Build.MANUFACTURER}/${Build.MODEL} 系统 API=${Build.VERSION.SDK_INT} ${BuildConfig.VERSION_NAME}(${BuildConfig.VERSION_CODE}) 显示=${displayState()}"
+            "播放会话已建立：输入模式=${SharedInput.current()?.state()?.getString("mode")}；${Build.MANUFACTURER}/${Build.MODEL} 系统 API=${Build.VERSION.SDK_INT} ${BuildConfig.VERSION_NAME}(${BuildConfig.VERSION_CODE}) 显示=${displayState()}"
         )
         repository = SongRepository(this)
         keys = ConfigStore.load(this)
@@ -330,23 +317,12 @@ class PlaybackSession : ContextWrapper(null), NativePlaybackSession {
     }
 
     private fun monitor() {
-        if (monitoring) return
+        if (displays.watching) return
         listenerGeometry = floatingGeometry()
-        getSystemService(DisplayManager::class.java)
-            .registerDisplayListener(displayListener, handler)
-        monitoring = true
-        handler.post(monitorDisplay)
+        displays.start()
     }
 
-    private fun stopMonitoring() {
-        handler.removeCallbacks(monitorDisplay)
-        if (!monitoring) return
-        monitoring = false
-        runCatching {
-            getSystemService(DisplayManager::class.java).unregisterDisplayListener(displayListener)
-        }
-            .onFailure { AppLog.w(TAG, "释放显示监听失败", it) }
-    }
+    private fun stopMonitoring() = displays.stop()
 
     override fun supportsHandover() = true
 
@@ -458,7 +434,7 @@ class PlaybackSession : ContextWrapper(null), NativePlaybackSession {
     override fun interrupt() {
         if (ensemble.active) {
             pauseNow()
-            app.luoxianlv.ensemble.EnsembleSession.current?.stopLocal(true)
+            EnsembleSession.current?.stopLocal(true)
         } else pause()
     }
 
@@ -470,7 +446,7 @@ class PlaybackSession : ContextWrapper(null), NativePlaybackSession {
         stopMonitoring()
         playing = false
         generation++
-        gestureWait.close()
+        tap.close()
         input.close()
         handler.removeCallbacksAndMessages(null)
         screenCapture.close()
@@ -488,7 +464,7 @@ class PlaybackSession : ContextWrapper(null), NativePlaybackSession {
             !loadingSong &&
             !waitingToPlay &&
             screenCapture.idle &&
-            gestureWait.idle &&
+            tap.idle &&
             input.idle &&
             remoteFixJobs.get() == 0 &&
             (!::floating.isInitialized || !floating.interacting)
@@ -496,7 +472,7 @@ class PlaybackSession : ContextWrapper(null), NativePlaybackSession {
     override fun released() =
         closed &&
             screenCapture.released &&
-            gestureWait.released &&
+            tap.released &&
             input.idle &&
             remoteFixJobs.get() == 0 &&
             scoreScope.coroutineContext[Job]?.isCompleted == true &&
@@ -622,7 +598,7 @@ class PlaybackSession : ContextWrapper(null), NativePlaybackSession {
 
     fun toggle() {
         if (!current) return
-        app.luoxianlv.ensemble.EnsembleSession.current
+        EnsembleSession.current
             ?.takeIf { it.active }
             ?.let {
                 it.toggle()
@@ -643,7 +619,7 @@ class PlaybackSession : ContextWrapper(null), NativePlaybackSession {
     fun play() {
         if (!current) return
         if (!ensemble.preparing)
-            app.luoxianlv.ensemble.EnsembleSession.current
+            EnsembleSession.current
                 ?.takeIf { it.active }
                 ?.let {
                     it.toggle()
@@ -691,7 +667,7 @@ class PlaybackSession : ContextWrapper(null), NativePlaybackSession {
         } else if (fixedKeys) {
             syncFixedLayout()
             startPlaying()
-        } else if (canCaptureScreen()) {
+        } else if (PlaybackScreenCapture.supported()) {
             preparing = true
             val token = ++generation
             floating.refresh()
@@ -828,7 +804,7 @@ class PlaybackSession : ContextWrapper(null), NativePlaybackSession {
                 val prepared =
                     withContext(ScoreWork.playback) {
                         val events =
-                            app.luoxianlv.ensemble.EnsembleScore.events(
+                            EnsembleScore.events(
                                 arguments.getString("events").orEmpty(),
                                 arguments.getLong("durationUs"),
                             )
@@ -975,16 +951,6 @@ class PlaybackSession : ContextWrapper(null), NativePlaybackSession {
         return false
     }
 
-    /** 无障碍截图从 Android 11 起提供；shell 截图可用于 Android 8–10。 */
-    private fun canCaptureScreen(): Boolean {
-        val input = app.luoxianlv.hot.contract.SharedInput.current()
-        val mode = input?.state()?.getString("mode")
-        return Build.VERSION.SDK_INT >= Build.VERSION_CODES.R ||
-            mode == app.luoxianlv.hot.contract.SharedInput.SHIZUKU ||
-            mode == app.luoxianlv.hot.contract.SharedInput.WIRELESS ||
-            mode == app.luoxianlv.hot.contract.SharedInput.ROOT
-    }
-
     /** 截图识别后保存布局并同步音区；回调在主线程执行。 */
     private fun syncWithScreen(
         token: Int,
@@ -1002,7 +968,7 @@ class PlaybackSession : ContextWrapper(null), NativePlaybackSession {
             }
             return
         }
-        if (!canCaptureScreen()) {
+        if (!PlaybackScreenCapture.supported()) {
             done(false)
             return
         }
@@ -1051,9 +1017,7 @@ class PlaybackSession : ContextWrapper(null), NativePlaybackSession {
     fun pause() {
         if (!current) return
         pauseNow()
-        app.luoxianlv.ensemble.EnsembleSession.current
-            ?.takeIf { it.active }
-            ?.let { it.stopLocal(true, it.owner) }
+        EnsembleSession.current?.takeIf { it.active }?.let { it.stopLocal(true, it.owner) }
     }
 
     internal fun pauseNow() {
@@ -1069,7 +1033,7 @@ class PlaybackSession : ContextWrapper(null), NativePlaybackSession {
         busy = false
         baseMs = pausedPosition
         handler.removeCallbacks(next)
-        gestureWait.cancel()
+        tap.cancel()
         input.release()
         songLoad.pause()
         AppLog.log("暂停播放：播放中=$wasPlaying 准备中=$wasPreparing")
@@ -1092,7 +1056,7 @@ class PlaybackSession : ContextWrapper(null), NativePlaybackSession {
 
     fun seek(milliseconds: Long) {
         if (!current) return
-        if (app.luoxianlv.ensemble.EnsembleSession.current?.active == true) {
+        if (EnsembleSession.current?.active == true) {
             error = "合奏进度由主控统一安排"
             floating.refresh()
             return
@@ -1105,7 +1069,7 @@ class PlaybackSession : ContextWrapper(null), NativePlaybackSession {
 
     fun setSpeed(value: Float) {
         if (!current) return
-        if (app.luoxianlv.ensemble.EnsembleSession.current?.active == true) return
+        if (EnsembleSession.current?.active == true) return
         val resume = playing
         pause()
         speed = value.coerceIn(.5f, 2f)
@@ -1277,10 +1241,7 @@ class PlaybackSession : ContextWrapper(null), NativePlaybackSession {
     private fun finishGesture(success: Boolean) {
         busy = false
         if (!success) {
-            if (ensemble.active) {
-                pauseNow()
-                app.luoxianlv.ensemble.EnsembleSession.current?.stopLocal(true)
-            } else pause()
+            interrupt()
             error = gestureFailure ?: "手势未完成"
             AppLog.w(TAG, error ?: "手势未完成")
         } else if (playing) {
@@ -1354,7 +1315,7 @@ class PlaybackSession : ContextWrapper(null), NativePlaybackSession {
         }
         val frame =
             coordinateFrame
-                ?: if (!canCaptureScreen()) {
+                ?: if (!PlaybackScreenCapture.supported()) {
                     PlaybackCoordinates.Frame(currentDisplay.width, currentDisplay.height)
                 } else {
                     gestureFailure = "缺少无障碍截图坐标，请重新识别"
@@ -1375,7 +1336,6 @@ class PlaybackSession : ContextWrapper(null), NativePlaybackSession {
         AppLog.log(
             "按下：归一化坐标=($x,$y) -> ${px.toInt()},${py.toInt()} 边界=${bounds.width()}x${bounds.height()} 显示=$currentDisplay 时长毫秒=$duration"
         )
-        val path = Path().apply { moveTo(px, py) }
         var completed = false
         val token = generation
 
@@ -1430,70 +1390,34 @@ class PlaybackSession : ContextWrapper(null), NativePlaybackSession {
             }
         )
             return
-        // 每个音符发送一条完整静态手势；将长音拆成多次 dispatchGesture 在部分系统上会被取消。
-        val length = duration.coerceIn(1, GestureDescription.getMaxGestureDuration())
         val originPosition = positionMs
-        val wait =
-            gestureWait.start(length) {
-                if (closed || token != generation || completed) return@start
-                gestureFailure = "无障碍响应超时，请重新点击播放"
-                // 系统结果未确认，不把等待时间计入已演奏进度，也不自动补发按键。
-                baseMs = originPosition
-                anchor = SystemClock.uptimeMillis()
-                finish(false)
+        val pressed = "${px.toInt()},${py.toInt()} / ${bounds.width()}x${bounds.height()}"
+        tap.dispatch(
+            binding,
+            px,
+            py,
+            duration,
+            stale = { closed || token != generation || completed },
+        ) { result ->
+            when (result) {
+                AccessibilityTap.Result.DONE -> {
+                    floating.mark(px, py)
+                    finish(true)
+                    return@dispatch
+                }
+                AccessibilityTap.Result.TIMED_OUT -> {
+                    gestureFailure = "无障碍响应超时，请重新点击播放"
+                    // 系统结果未确认，不把等待时间计入已演奏进度，也不自动补发按键。
+                    baseMs = originPosition
+                    anchor = SystemClock.uptimeMillis()
+                }
+                AccessibilityTap.Result.CANCELLED -> {
+                    interruptionGuard.interrupted(SystemClock.uptimeMillis())
+                    gestureFailure = "手势被系统取消 ($pressed)"
+                }
+                AccessibilityTap.Result.REJECTED -> gestureFailure = "系统拒绝手势 ($pressed)"
+                AccessibilityTap.Result.FAILED -> gestureFailure = "无法发送播放手势，请重新开启无障碍后重试"
             }
-        try {
-            val stroke = GestureDescription.StrokeDescription(path, 0, length, false)
-            val gesture = GestureDescription.Builder().addStroke(stroke).build()
-            val accepted =
-                binding.gesture(
-                    gesture,
-                    AccessibilityBinding.GestureCallback { success ->
-                        AppLog.log(
-                            "系统手势回调：请求=${wait.id} 完成=$success " +
-                                "等待=${SystemClock.uptimeMillis() - wait.startedAt}毫秒 " +
-                                "当前请求=${token == generation && !closed}"
-                        )
-                        if (closed || token != generation || !wait.arrived(success))
-                            return@GestureCallback
-                        if (!wait.complete()) return@GestureCallback
-                        if (success) {
-                            AppLog.log("手势完成：坐标=${px.toInt()},${py.toInt()}")
-                            floating.mark(px, py)
-                            finish(true)
-                        } else {
-                            interruptionGuard.interrupted(SystemClock.uptimeMillis())
-                            AppLog.log("手势被取消：坐标=${px.toInt()},${py.toInt()}")
-                            gestureFailure =
-                                "手势被系统取消 (${px.toInt()},${py.toInt()} / ${bounds.width()}x${bounds.height()})"
-                            finish(false)
-                        }
-                    },
-                )
-            wait.returned(accepted)
-            AppLog.log(
-                "系统手势派发返回：请求=${wait.id} 接受=$accepted " +
-                    "耗时=${SystemClock.uptimeMillis() - wait.startedAt}毫秒"
-            )
-            if (!accepted) {
-                if (!wait.complete()) return
-                AppLog.log("系统拒绝手势：坐标=${px.toInt()},${py.toInt()}")
-                gestureFailure =
-                    "系统拒绝手势 (${px.toInt()},${py.toInt()} / ${bounds.width()}x${bounds.height()})"
-                finish(false)
-            } else if (wait.expired()) {
-                // 同步系统调用可能占住主线程；返回后仍按原截止时间处理。
-                wait.complete()
-            }
-        } catch (failure: Exception) {
-            AppLog.w(TAG, "无法发送播放手势", failure)
-            if (closed || token != generation || completed) return
-            if (wait.expired()) {
-                wait.complete()
-                return
-            }
-            wait.cancel()
-            gestureFailure = "无法发送播放手势，请重新开启无障碍后重试"
             finish(false)
         }
     }
