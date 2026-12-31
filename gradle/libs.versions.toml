@@ -18,7 +18,7 @@ umengApm = "2.1.0"
 umengApmPlugin = "2.0.0"
 
 ktor = "3.6.1"
-javaWebSocket = "1.6.0"
+javaWebSocket = "1.6.1"
 
 [libraries]
 protobuf-java = { module = "com.google.protobuf:protobuf-java", version = "4.36.2" }
